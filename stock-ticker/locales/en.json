@@ -1,0 +1,9 @@
+{
+  "Persist your watchlist, sort order, refresh interval and alert history between IDE sessions.": "Persist your watchlist, sort order, refresh interval and alert history between IDE sessions.",
+  "React to settings changes so the panel reformats immediately.": "React to settings changes so the panel reformats immediately.",
+  "Fetch quotes for your A-share, Hong Kong and US watchlist symbols.": "Fetch quotes for your A-share, Hong Kong and US watchlist symbols.",
+  "Search A-shares, Hong Kong and US stocks by code, Chinese name or pinyin initials.": "Search A-shares, Hong Kong and US stocks by code, Chinese name or pinyin initials.",
+  "Load the current day's intraday chart for the hovered stock across all supported markets.": "Load the current day's intraday chart for the hovered stock across all supported markets.",
+  "添加自选股": "Add Stock",
+  "常规": "General"
+}

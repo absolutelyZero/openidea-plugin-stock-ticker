@@ -1,21 +1,28 @@
 id = "absolutelyzero.stock-ticker"
 name = "Stock Ticker"
-version = "0.4.5"
-description = "A 股行情侧边栏：四列自选股实时报价，鼠标悬停即看当日分时图，支持代码/名称/拼音模糊搜索、拖拽排序与面板内定时刷新。"
+version = "0.6.0"
+description = "多市场行情侧边栏：沪深京 A 股、港股与美股四列自选股实时报价，鼠标悬停即看当日分时图，支持代码/名称/拼音模糊搜索、拖拽排序与插件侧定时刷新。"
 authors = ["absolutelyZero"]
 license = "MIT"
 homepage = "https://github.com/absolutelyZero/openidea-plugin-stock-ticker"
-change-notes = "0.4.5 — 侧边栏视图补上专属图标（view.svg，与市场展示的插件图标同一母题，按 24px 侧栏尺寸重绘），不再显示宿主的默认视图图标；其余行为不变。"
+change-notes = "0.6.0 — 新增港股（hk. 前缀）与美股（us. 前缀）支持，与沪深京 A 股共存于同一自选股列表；代码解析、行情、检索、分时与跳转按市场区分时区、币种与交易时段，A 股数据与展示完全兼容。仍需 OpenIDEA 0.1.58+（插件 API 1.21）。注意：回退到旧版本时港股/美股条目会暂时不可见，重装本版本即可恢复。"
 categories = ["tools"]
 icon = "icon.svg"
 icon-dark = "icon_dark.svg"
-engines.openidea = "^1.3"
+engines.openidea = "^1.21"
 wasm = "dist/plugin.wasm"
 activation = ["on-view:watchlist"]
 
 [capabilities]
 required = ["storage"]
-optional = ["net:qt.gtimg.cn", "net:proxy.finance.qq.com", "net:web.ifzq.gtimg.cn"]
+optional = ["events", "net:qt.gtimg.cn", "net:proxy.finance.qq.com", "net:web.ifzq.gtimg.cn"]
+
+[capabilities.reasons]
+storage = "Persist your watchlist, sort order, refresh interval and alert history between IDE sessions."
+events = "React to settings changes so the panel reformats immediately."
+"net:qt.gtimg.cn" = "Fetch quotes for your A-share, Hong Kong and US watchlist symbols."
+"net:proxy.finance.qq.com" = "Search A-shares, Hong Kong and US stocks by code, Chinese name or pinyin initials."
+"net:web.ifzq.gtimg.cn" = "Load the current day's intraday chart for the hovered stock across all supported markets."
 
 [[contributes.commands]]
 id = "refresh"
@@ -47,7 +54,17 @@ id = "test-connection"
 title = "Stock: Test Data Source"
 category = "Stock"
 
-# A single native tool window backed by a `sortable_table`.
+[[contributes.commands]]
+id = "open-permissions"
+title = "Stock: Open Permissions"
+category = "Stock"
+
+[[contributes.commands]]
+id = "open-settings"
+title = "Stock: Open Settings"
+category = "Stock"
+
+# A single WebView tool window: the page renders, the plugin fetches and schedules.
 [[contributes.views]]
 id = "watchlist"
 title = "行情"
@@ -55,6 +72,13 @@ location = "right"
 group = "stock"
 icon = "view.svg"
 web = "web/index.html"
+
+[[contributes.dialogs]]
+id = "add-stock"
+title = "添加自选股"
+web = "web/add.html"
+width = 460
+height = 520
 
 [[contributes.statusBar]]
 id = "index"

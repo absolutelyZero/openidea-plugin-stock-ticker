@@ -69,13 +69,14 @@ jobs:
           set -euo pipefail
           mkdir -p "$HOME/.local/bin"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          tag="$(gh release view --repo l0ng-ai/openidea --json tagName -q .tagName)"
+          tag="v0.1.58"
           if gh release download "$tag" --repo l0ng-ai/openidea \
               -p openidea-plugin-linux-x86_64.gz -D "$RUNNER_TEMP"; then
             gunzip -c "$RUNNER_TEMP/openidea-plugin-linux-x86_64.gz" > "$HOME/.local/bin/openidea-plugin"
             chmod +x "$HOME/.local/bin/openidea-plugin"
           else
-            cargo install --locked --git https://github.com/l0ng-ai/openidea ide-host --bin openidea-plugin
+            cargo install --locked --git https://github.com/l0ng-ai/openidea --tag "$tag" \
+              ide-host --bin openidea-plugin --force --root "$HOME/.local"
           fi
           "$HOME/.local/bin/openidea-plugin" --version
 
@@ -115,6 +116,26 @@ jobs:
           pkg="${{ env.PUBLISHER }}.${{ env.PLUGIN_ID }}-${{ steps.ver.outputs.version }}.oiplugin"
           openidea-plugin check "$pkg"
           sha256sum "$pkg" | tee "$pkg.sha256"
+
+      - name: Compatibility check with latest stable CLI (non-blocking)
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          latest="$(gh release view --repo l0ng-ai/openidea --json tagName -q .tagName)"
+          echo "Latest stable OpenIDEA: $latest"
+          if gh release download "$latest" --repo l0ng-ai/openidea \
+              -p openidea-plugin-linux-x86_64.gz -D "$tmp"; then
+            gunzip -c "$tmp/openidea-plugin-linux-x86_64.gz" > "$tmp/openidea-plugin"
+            chmod +x "$tmp/openidea-plugin"
+            "$tmp/openidea-plugin" --version
+            "$tmp/openidea-plugin" check "${{ env.PUBLISHER }}.${{ env.PLUGIN_ID }}-${{ steps.ver.outputs.version }}.oiplugin"
+          else
+            echo "No Linux CLI asset on $latest; skipping latest-CLI compatibility check"
+          fi
 
       - name: Publish Release asset
         shell: bash

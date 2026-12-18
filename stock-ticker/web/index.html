@@ -68,6 +68,8 @@
   .empty { padding: 24px 12px; text-align: center; color: var(--fg-muted); }
   .foot { flex: 0 0 auto; padding: 5px 8px; border-top: 1px solid var(--border); color: var(--fg-muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .foot .err { color: var(--danger); }
+  .inline-action { margin-left: 6px; padding: 1px 6px; font-size: 12px; line-height: 1.4; }
+  .chart-actions { min-height: 0; }
 </style>
 </head>
 <body>
@@ -98,6 +100,7 @@
       </div>
       <div id="chart-meta" class="chart-meta">将鼠标移到左侧股票行查看当日分时</div>
       <div id="chart-status" class="chart-status" role="status" aria-live="polite"></div>
+      <div class="chart-actions"><button id="chart-perm" class="inline-action" type="button" hidden>打开权限设置</button></div>
     </div>
   </div>
   <div id="foot" class="foot">正在加载…</div>
@@ -105,7 +108,7 @@
 <script>
   var state = {
     rows: [], columns: [], sortCol: 0, desc: false, interval: 10,
-    timer: null, selected: null,
+    selected: null,
     // drag & ordering state
     orderMode: 'column',
     dragging: false,
@@ -127,24 +130,37 @@
 
   function send(obj) {
     if (window.openidea && window.openidea.postMessage) {
+      obj.v = 1;
       window.openidea.postMessage(JSON.stringify(obj));
     }
+  }
+
+  function showNotice(message) {
+    if (!message) return;
+    var foot = document.getElementById('foot');
+    var span = document.createElement('span');
+    span.className = 'err';
+    span.textContent = ' · ' + message;
+    foot.appendChild(span);
   }
 
   function onMessage(text) {
     var m;
     try { m = JSON.parse(text); } catch (e) { return; }
-    if (m && m.type === 'snapshot') {
+    if (!m || m.v !== 1) return;
+    if (m.type === 'snapshot') {
       // Avoid re-rendering mid-drag (would drop the dragged row / indicator).
       if (state.dragging) {
         state.deferredSnapshot = m;
       } else {
         applySnapshot(m);
       }
-    } else if (m && m.type === 'minute') {
+    } else if (m.type === 'minute') {
       // A stale response must never overwrite the chart of the hovered row.
       if (m.reqId !== state.minuteActiveReqId) return;
       applyMinuteMessage(m);
+    } else if (m.type === 'notice') {
+      showNotice(m.message);
     }
   }
 
@@ -159,7 +175,6 @@
     if (document.activeElement !== input) input.value = state.interval;
     renderRows();
     renderFoot(m);
-    restartTimer();
   }
 
   function renderHead() {
@@ -194,6 +209,12 @@
     state.rows.forEach(function (row) {
       var tr = document.createElement('tr');
       tr.dataset.symbol = row.symbol;
+      // Market + currency metadata from the snapshot, shown on hover.
+      // A-share rows keep their previous plain code/name title.
+      if (row.market && row.currency) {
+        tr.title = (row.displayCode || (row.cells && row.cells[0]) || row.symbol)
+          + ' · ' + row.market + ' · ' + row.currency;
+      }
       // NOTE: do NOT set draggable=true. This WebView hands the gesture to the
       // OS after dragstart and never emits dragover/drop. Reordering uses
       // mousedown/mousemove/mouseup instead (see below).
@@ -264,6 +285,10 @@
     el.className = 'chart-status' + (isError ? ' err' : '');
   }
 
+  function setChartPermission(show) {
+    $('chart-perm').hidden = !show;
+  }
+
   function showOverlay(text) {
     $('chart-overlay-text').textContent = text || '加载中…';
     $('chart-overlay').hidden = false;
@@ -290,20 +315,59 @@
     return el;
   }
 
-  // A-share session: 09:30-11:30 plus 13:00-15:00 = 240 plotted minutes.
-  var SESSION_MINUTES = 240;
-  // `HHMM` -> minutes since the open, with the lunch break collapsed so the
-  // 11:30 and 13:00 samples share the same x position.
-  function sessionMinute(raw) {
-    var s = String(raw || '');
-    if (s.length !== 4 || !/^[0-9]{4}$/.test(s)) return null;
-    var h = Number(s.slice(0, 2)), mi = Number(s.slice(2));
-    if (h > 23 || mi > 59) return null;
-    var t = h * 60 + mi;
-    if (t < 570 || t > 900) return null;
-    if (t <= 690) return t - 570;
-    if (t >= 780) return 120 + (t - 780);
-    return 120;
+  // Default A-share session: 09:30-11:30 plus 13:00-15:00 = 240 minutes.
+  // The plugin supplies per-market sessions in the minute message; when absent
+  // we fall back to this so A-share rendering is byte-for-byte unchanged.
+  var DEFAULT_SESSIONS = [[570, 690], [780, 900]];
+
+  function fmtMinute(t) {
+    var h = Math.floor(t / 60), mi = t % 60;
+    return (h < 10 ? '0' : '') + h + ':' + (mi < 10 ? '0' : '') + mi;
+  }
+
+  // Build a layout from minute-interval spans: total plotted minutes, a
+  // HHMM -> collapsed-minute mapper, and axis tick labels at span boundaries.
+  function sessionLayout(sessions) {
+    var spans = (sessions && sessions.length) ? sessions : DEFAULT_SESSIONS;
+    var total = 0;
+    for (var i = 0; i < spans.length; i++) {
+      total += Math.max(0, Number(spans[i][1]) - Number(spans[i][0]));
+    }
+    if (!total) total = 1;
+    function minuteOf(raw) {
+      var s = String(raw || '');
+      if (s.length !== 4 || !/^[0-9]{4}$/.test(s)) return null;
+      var h = Number(s.slice(0, 2)), mi = Number(s.slice(2));
+      if (h > 23 || mi > 59) return null;
+      var t = h * 60 + mi;
+      var acc = 0;
+      for (var i = 0; i < spans.length; i++) {
+        var a = Number(spans[i][0]), b = Number(spans[i][1]);
+        if (t >= a && t <= b) return acc + (t - a);
+        acc += Math.max(0, b - a);
+      }
+      return null;
+    }
+    // Ticks at the start of each span and the final close. For the A-share
+    // layout we preserve the historic labels including the lunch join.
+    var isA = spans.length === 2 && spans[0][0] === 570 && spans[0][1] === 690
+      && spans[1][0] === 780 && spans[1][1] === 900;
+    var ticks = isA
+      ? [[0, '09:30'], [60, '10:30'], [120, '11:30/13:00'], [180, '14:00'], [240, '15:00']]
+      : buildTicks(spans);
+    return { total: total, minuteOf: minuteOf, ticks: ticks };
+  }
+
+  function buildTicks(spans) {
+    var out = [], acc = 0;
+    for (var i = 0; i < spans.length; i++) {
+      var a = Number(spans[i][0]), b = Number(spans[i][1]);
+      out.push([acc, fmtMinute(a)]);
+      acc += Math.max(0, b - a);
+      if (i < spans.length - 1) out.push([acc, fmtMinute(b) + '/' + fmtMinute(Number(spans[i + 1][0]))]);
+    }
+    out.push([acc, fmtMinute(Number(spans[spans.length - 1][1]))]);
+    return out;
   }
 
   function renderChart(m) {
@@ -313,10 +377,12 @@
     if (!points.length) return;
     var W = 600, H = 240, L = 48, R = 12, T = 12, B = 24;
     var x0 = L, x1 = W - R, y0 = T, y1 = H - B;
+    var layout = sessionLayout(m.sessions);
+    var totalMinutes = layout.total;
     var prices = [], minutes = [], axisOk = true;
     for (var i = 0; i < points.length; i++) {
       prices.push(Number(points[i][1]));
-      var mm = sessionMinute(points[i][0]);
+      var mm = layout.minuteOf(points[i][0]);
       if (mm === null) axisOk = false;
       minutes.push(mm);
     }
@@ -335,7 +401,7 @@
     // The X axis always spans the whole session (09:30-15:00), so the line
     // grows from the left instead of being stretched across the pane.
     function X(index) {
-      if (axisOk) return x0 + (x1 - x0) * minutes[index] / SESSION_MINUTES;
+      if (axisOk) return x0 + (x1 - x0) * minutes[index] / totalMinutes;
       return points.length === 1 ? (x0 + x1) / 2 : x0 + (x1 - x0) * index / (points.length - 1);
     }
     function Y(price) { return y1 - (price - min) / span * (y1 - y0); }
@@ -349,13 +415,12 @@
       svg.appendChild(pl);
     }
 
-    // Fixed session ticks: 09:30 / 10:30 / 11:30-13:00 / 14:00 / 15:00.
-    var ticks = axisOk
-      ? [[0, '09:30'], [60, '10:30'], [120, '11:30/13:00'], [180, '14:00'], [240, '15:00']]
-      : null;
+    // Session ticks: A-share keeps its historic labels; HK/US derive from
+    // the market sessions supplied by the plugin.
+    var ticks = axisOk ? layout.ticks : null;
     if (ticks) {
       for (var t = 0; t < ticks.length; t++) {
-        var tx = x0 + (x1 - x0) * ticks[t][0] / SESSION_MINUTES;
+        var tx = x0 + (x1 - x0) * ticks[t][0] / totalMinutes;
         svg.appendChild(svgEl('line', {
           x1: tx, y1: y0, x2: tx, y2: y1,
           stroke: 'var(--chart-grid)', 'stroke-width': 1, 'stroke-opacity': 0.35,
@@ -469,6 +534,7 @@
     $('chart-overlay').hidden = true;
     $('chart-meta').textContent = hint;
     setChartStatus('');
+    setChartPermission(false);
   }
 
   function clearChart(symbol, message) {
@@ -480,12 +546,14 @@
     $('chart-empty').hidden = false;
     $('chart-overlay').hidden = true;
     $('chart-meta').textContent = message;
+    setChartPermission(false);
   }
 
   function applyMinuteData(m) {
     state.shownSymbol = m.symbol;
     $('chart-empty').hidden = true;
     $('chart-overlay').hidden = true;
+    setChartPermission(false);
     renderChart(m);
     setChartStatus('');
     markActive(m.symbol);
@@ -510,6 +578,7 @@
     // switch must not leave a previous stock's data on screen.
     if (m.symbol !== state.shownSymbol) clearChart(m.symbol, text);
     else hideOverlay();
+    setChartPermission(m.status === 'denied');
   }
 
   function requestMinute(symbol, force) {
@@ -717,18 +786,23 @@
     if (m.source) parts.push(m.source);
     if (m.clock) parts.push(m.clock);
     if (typeof m.ageSec === 'number' && m.ageSec >= 0) parts.push(m.ageSec + 's 前');
+    if (m.denied) parts.push('自动刷新已暂停');
     foot.appendChild(document.createTextNode(parts.join(' · ') || '未拉取'));
+    if (m.denied) {
+      var perm = document.createElement('button');
+      perm.type = 'button';
+      perm.className = 'inline-action';
+      perm.textContent = '打开权限设置';
+      perm.title = '打开 Stock Ticker 的插件权限页';
+      perm.onclick = function () { send({ type: 'open-permissions' }); };
+      foot.appendChild(perm);
+    }
     if (m.error) {
       var err = document.createElement('span');
       err.className = 'err';
       err.textContent = ' · ' + m.error;
       foot.appendChild(err);
     }
-  }
-
-  function restartTimer() {
-    if (state.timer) clearInterval(state.timer);
-    state.timer = setInterval(function () { send({ type: 'refresh' }); }, state.interval * 1000);
   }
 
   document.getElementById('refresh').onclick = function () { send({ type: 'refresh' }); };
@@ -740,19 +814,26 @@
   document.getElementById('remove').onclick = function () {
     if (state.selected) send({ type: 'remove', symbol: state.selected });
   };
+  document.getElementById('chart-perm').onclick = function () { send({ type: 'open-permissions' }); };
   document.getElementById('secs').onchange = function (e) {
     var v = Math.max(3, Math.min(300, Number(e.target.value) || 10));
     e.target.value = v;
     state.interval = v;
-    restartTimer();
     send({ type: 'prefs', intervalSec: v });
   };
+
+  function sendVisibility() {
+    send({ type: 'visibility', visible: document.visibilityState !== 'hidden' });
+  }
 
   if (window.openidea && window.openidea.onMessage) {
     window.openidea.onMessage(onMessage);
   }
+  document.addEventListener('visibilitychange', sendVisibility);
+  window.addEventListener('pagehide', function () { send({ type: 'visibility', visible: false }); });
   renderHead();
   send({ type: 'hello' });
+  sendVisibility();
 </script>
 </body>
 </html>

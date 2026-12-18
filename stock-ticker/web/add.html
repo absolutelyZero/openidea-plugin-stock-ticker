@@ -1,0 +1,274 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: var(--openidea-bg, transparent);
+    --fg: var(--openidea-fg, #cccccc);
+    --fg-muted: var(--openidea-fg-muted, #8b949e);
+    --border: var(--openidea-border, #3c3c3c);
+    --hover: var(--openidea-bg-hover, rgba(255, 255, 255, 0.06));
+    --sel: var(--openidea-bg-selected, rgba(88, 166, 255, 0.18));
+    --accent: var(--openidea-accent, #4c9aff);
+    --danger: var(--openidea-danger, #e5534b);
+    --input: var(--openidea-bg-input, rgba(255, 255, 255, 0.06));
+    --font: var(--openidea-font-ui, system-ui, -apple-system, "Segoe UI", sans-serif);
+    --mono: var(--openidea-font-mono, ui-monospace, Consolas, monospace);
+  }
+  [hidden] { display: none !important; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { display: flex; flex-direction: column; font: 13px/1.45 var(--font); color: var(--fg); background: var(--bg); padding: 10px; gap: 8px; }
+  .search { display: flex; gap: 6px; align-items: center; }
+  #q { flex: 1 1 auto; min-width: 0; font: inherit; color: var(--fg); background: var(--input); border: 1px solid var(--border); border-radius: 5px; padding: 6px 8px; outline: none; }
+  #q:focus { border-color: var(--accent); }
+  button { font: inherit; color: var(--fg); background: var(--input); border: 1px solid var(--border); border-radius: 5px; padding: 5px 9px; cursor: pointer; }
+  button:hover { background: var(--hover); }
+  button[disabled] { opacity: 0.45; cursor: default; }
+  .status { min-height: 18px; font-size: 12px; color: var(--fg-muted); display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .status.err { color: var(--danger); }
+  .status button { padding: 1px 6px; font-size: 12px; }
+  .list { flex: 1 1 auto; min-height: 0; overflow: auto; border: 1px solid var(--border); border-radius: 5px; margin: 0; padding: 4px; list-style: none; }
+  .row { display: flex; align-items: baseline; gap: 8px; padding: 5px 7px; border-radius: 4px; cursor: pointer; user-select: none; }
+  .row:hover, .row.active { background: var(--sel); }
+  .row .code { font-family: var(--mono); color: var(--fg-muted); flex: 0 0 auto; }
+  .row .name { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .row .badge { flex: 0 0 auto; font-size: 11px; color: var(--fg-muted); border: 1px solid var(--border); border-radius: 4px; padding: 0 4px; }
+  .empty { padding: 20px 8px; text-align: center; color: var(--fg-muted); }
+  .foot { flex: 0 0 auto; font-size: 12px; color: var(--fg-muted); min-height: 18px; }
+</style>
+</head>
+<body>
+  <div class="search">
+    <input id="q" type="text" autofocus autocomplete="off" spellcheck="false"
+           placeholder="输入代码 / 中文名 / 拼音首字母" aria-label="搜索 A 股">
+    <button id="cancel" type="button">取消</button>
+  </div>
+  <div id="status" class="status" role="status" aria-live="polite">输入代码、中文名或拼音首字母开始搜索</div>
+  <ul id="list" class="list" role="listbox" aria-label="股票候选"></ul>
+  <div class="empty" id="empty" hidden>输入关键词后显示候选</div>
+  <div class="foot">↑↓ 选择 · Enter 添加 · Esc 取消</div>
+
+<script>
+  var state = {
+    seq: 0,
+    activeReq: 0,
+    items: [],
+    selected: -1,
+    debounce: null,
+    adding: false
+  };
+  var q = document.getElementById('q');
+  var list = document.getElementById('list');
+  var statusEl = document.getElementById('status');
+  var emptyEl = document.getElementById('empty');
+
+  function send(obj) {
+    if (window.openidea && window.openidea.postMessage) {
+      obj.v = 1;
+      window.openidea.postMessage(JSON.stringify(obj));
+    }
+  }
+
+  function closeDialog() {
+    if (window.openidea && window.openidea.dialog && window.openidea.dialog.close) {
+      window.openidea.dialog.close();
+    }
+  }
+
+  function setStatus(text, isError, showPermission) {
+    statusEl.textContent = '';
+    statusEl.className = 'status' + (isError ? ' err' : '');
+    statusEl.appendChild(document.createTextNode(text || ''));
+    if (showPermission) {
+      var perm = document.createElement('button');
+      perm.type = 'button';
+      perm.textContent = '打开权限设置';
+      perm.onclick = function () { send({ type: 'open-permissions' }); };
+      statusEl.appendChild(perm);
+    }
+  }
+
+  function clearItems() {
+    state.items = [];
+    state.selected = -1;
+    list.textContent = '';
+    emptyEl.hidden = true;
+  }
+
+  function renderEmpty(text) {
+    list.textContent = '';
+    emptyEl.textContent = text;
+    emptyEl.hidden = false;
+  }
+
+  function markSelection() {
+    var rows = list.querySelectorAll('li.row');
+    for (var i = 0; i < rows.length; i++) {
+      var on = i === state.selected;
+      rows[i].classList.toggle('active', on);
+      rows[i].setAttribute('aria-selected', on ? 'true' : 'false');
+      if (on && rows[i].scrollIntoView) rows[i].scrollIntoView({ block: 'nearest' });
+    }
+  }
+
+  function choose(item) {
+    if (!item || state.adding) return;
+    state.adding = true;
+    setStatus('正在添加 ' + item.symbol + '…', false, false);
+    send({ type: 'add', symbol: item.symbol });
+  }
+
+  function renderItems(m) {
+    clearItems();
+    emptyEl.hidden = true;
+    state.items = Array.isArray(m.items) ? m.items : [];
+    if (!state.items.length) {
+      renderEmpty('未找到匹配的 A 股');
+      return;
+    }
+    state.items.forEach(function (item, index) {
+      var li = document.createElement('li');
+      li.className = 'row';
+      li.setAttribute('role', 'option');
+      li.setAttribute('aria-selected', 'false');
+      var code = document.createElement('span');
+      code.className = 'code';
+      code.textContent = String(item.symbol || '').split('.').pop() || String(item.symbol || '');
+      var name = document.createElement('span');
+      name.className = 'name';
+      name.textContent = item.name || String(item.symbol || '');
+      li.appendChild(code);
+      li.appendChild(name);
+      if (item.direct) {
+        var badge = document.createElement('span');
+        badge.className = 'badge';
+        badge.textContent = '代码';
+        li.appendChild(badge);
+      }
+      li.onmouseenter = function () { state.selected = index; markSelection(); };
+      li.onclick = function () { state.selected = index; choose(state.items[index]); };
+      list.appendChild(li);
+    });
+    if (state.selected < 0) state.selected = 0;
+    markSelection();
+  }
+
+  function applySearchResult(m) {
+    if (m.reqId !== state.activeReq) return;
+    if (m.status === 'cancelled') return;
+    if (m.status === 'ok') {
+      setStatus('选择要添加的股票', false, false);
+      renderItems(m);
+      return;
+    }
+    if (m.status === 'empty') {
+      clearItems();
+      renderEmpty(m.error || '未找到匹配的 A 股');
+      setStatus(m.error || '未找到匹配，可尝试输入完整六位代码', false, false);
+      return;
+    }
+    clearItems();
+    var text = m.error || '搜索失败';
+    setStatus(text, true, m.status === 'denied');
+    renderEmpty(text);
+  }
+
+  function applyAddResult(m) {
+    state.adding = false;
+    if (m.status === 'ok') {
+      closeDialog();
+      return;
+    }
+    var text = m.message || '添加失败';
+    setStatus(text, true, false);
+    renderEmpty(text);
+  }
+
+  function onMessage(text) {
+    var m;
+    try { m = JSON.parse(text); } catch (e) { return; }
+    if (!m || m.v !== 1) return;
+    if (m.type === 'searchResult') {
+      applySearchResult(m);
+    } else if (m.type === 'addResult') {
+      applyAddResult(m);
+    } else if (m.type === 'notice') {
+      state.adding = false;
+      setStatus(m.message || '操作失败', true, false);
+    }
+  }
+
+  function startSearch() {
+    var keyword = q.value.trim();
+    if (!keyword) {
+      state.activeReq = ++state.seq;
+      clearItems();
+      setStatus('输入代码、中文名或拼音首字母开始搜索', false, false);
+      emptyEl.hidden = true;
+      return;
+    }
+    state.activeReq = ++state.seq;
+    setStatus('搜索中…', false, false);
+    send({ type: 'search', query: keyword, reqId: state.activeReq });
+  }
+
+  function cancelDebounce() {
+    if (state.debounce) {
+      clearTimeout(state.debounce);
+      state.debounce = null;
+    }
+  }
+
+  q.addEventListener('input', function () {
+    cancelDebounce();
+    var keyword = q.value.trim();
+    if (!keyword) {
+      startSearch();
+      return;
+    }
+    state.debounce = setTimeout(function () {
+      state.debounce = null;
+      startSearch();
+    }, 250);
+  });
+
+  q.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeDialog();
+      return;
+    }
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      if (!state.items.length) return;
+      e.preventDefault();
+      var delta = e.key === 'ArrowDown' ? 1 : -1;
+      state.selected = (state.selected + delta + state.items.length) % state.items.length;
+      markSelection();
+      return;
+    }
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      if (state.debounce) {
+        cancelDebounce();
+        startSearch();
+        return;
+      }
+      if (state.items.length && state.selected >= 0) {
+        choose(state.items[state.selected]);
+      }
+    }
+  });
+
+  document.getElementById('cancel').onclick = function () { closeDialog(); };
+
+  if (window.openidea && window.openidea.onMessage) {
+    window.openidea.onMessage(onMessage);
+  }
+  send({ type: 'hello' });
+  if (q.focus) q.focus();
+</script>
+</body>
+</html>

@@ -137,7 +137,7 @@ dependencies = [
 
 [[package]]
 name = "openidea-plugin-stock-ticker"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "encoding_rs",
  "openidea-plugin",

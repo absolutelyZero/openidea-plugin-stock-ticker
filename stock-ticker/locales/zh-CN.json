@@ -1,0 +1,9 @@
+{
+  "Persist your watchlist, sort order, refresh interval and alert history between IDE sessions.": "保存自选股、排序方式、刷新间隔与预警去重记录，使它们在重启与空闲回收后仍然保留。",
+  "React to settings changes so the panel reformats immediately.": "接收设置变更事件，使小数位数与涨跌样式修改后立即反映到行情面板。",
+  "Fetch quotes for your A-share, Hong Kong and US watchlist symbols.": "通过腾讯行情接口批量获取沪深京 A 股、港股与美股自选标的的实时报价。",
+  "Search A-shares, Hong Kong and US stocks by code, Chinese name or pinyin initials.": "按代码、中文名称或拼音首字母检索沪深京 A 股、港股与美股标的。",
+  "Load the current day's intraday chart for the hovered stock across all supported markets.": "获取悬停股票当日的分时数据以绘制右侧分时图，覆盖所有支持的市场。",
+  "添加自选股": "添加自选股",
+  "常规": "常规"
+}

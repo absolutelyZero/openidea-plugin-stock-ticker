@@ -1,6 +1,7 @@
 //! Persisted state. The wasm instance is reclaimed after five idle minutes, so
 //! `host::storage` is the only source of truth; instance memory is a cache.
 
+use crate::market::{self, Market};
 use crate::model::{MinuteSeries, OrderMode, Snapshot, WatchItem};
 use openidea_plugin::{Error, LogLevel, host, views::TableSort};
 use serde::{Deserialize, Serialize};
@@ -43,7 +44,10 @@ impl DisplayConfig {
         }
     }
 
-    /// Settings are read at render time; API 1.3 has no settings-changed event.
+    /// Settings are read at render time. API 1.4 added `settings-changed`; the
+    /// plugin subscribes to it when `events` is granted and refreshes through
+    /// `refresh_config` without a restart. A host without the event still
+    /// picks up changes on the next command or refresh.
     pub fn read() -> Self {
         Self {
             precision: host::setting_number("precision")
@@ -75,7 +79,10 @@ impl Default for State {
         Self {
             watch: Vec::new(),
             snapshot: None,
-            sort: TableSort { column: 0, descending: false },
+            sort: TableSort {
+                column: 0,
+                descending: false,
+            },
             order_mode: OrderMode::Column,
             meta: Meta::default(),
             config: DisplayConfig::fallback(),
@@ -108,11 +115,20 @@ fn write<T: Serialize>(key: &str, value: &T) -> Result<(), Error> {
 
 impl State {
     pub fn load() -> Self {
-        let sort: SortState = read(SORT, SortState { column: 0, descending: false });
+        let sort: SortState = read(
+            SORT,
+            SortState {
+                column: 0,
+                descending: false,
+            },
+        );
         let mut state = Self {
             watch: read(WATCH, Vec::new()),
             snapshot: read(QUOTES, None),
-            sort: TableSort { column: sort.column, descending: sort.descending },
+            sort: TableSort {
+                column: sort.column,
+                descending: sort.descending,
+            },
             // Legacy data has no order-mode key: fall back to column sorting
             // so upgrades keep the previous visible behavior.
             order_mode: read(ORDER_MODE, OrderMode::Column),
@@ -140,7 +156,10 @@ impl State {
     pub fn save_sort(&self) -> Result<(), Error> {
         write(
             SORT,
-            &SortState { column: self.sort.column, descending: self.sort.descending },
+            &SortState {
+                column: self.sort.column,
+                descending: self.sort.descending,
+            },
         )
     }
 
@@ -180,9 +199,9 @@ impl State {
                 let clock = s
                     .quotes
                     .iter()
-                    .filter_map(|q| q.ts)
-                    .max()
-                    .map(fmt_clock)
+                    .filter_map(|q| q.ts.map(|t| (t, q.symbol.as_str())))
+                    .max_by_key(|(t, _)| *t)
+                    .map(|(t, sym)| fmt_clock(t, sym))
                     .unwrap_or_default();
                 (format_age(age), age > self.config.stale_after_secs, clock)
             }
@@ -195,11 +214,18 @@ impl State {
         let stale_mark = if stale { " · 陈旧" } else { "" };
         // The quote clock (from the data source) makes a refresh visible: if it
         // never advances, nothing is being fetched.
-        let clock_part = if clock.is_empty() { String::new() } else { format!(" · {clock}") };
+        let clock_part = if clock.is_empty() {
+            String::new()
+        } else {
+            format!(" · {clock}")
+        };
         format!(
             "{} 只 · {}{} · {}{}{}",
             self.watch.len(),
-            self.snapshot.as_ref().map(|s| s.source.as_str()).unwrap_or("未拉取"),
+            self.snapshot
+                .as_ref()
+                .map(|s| s.source.as_str())
+                .unwrap_or("未拉取"),
             clock_part,
             time,
             stale_mark,
@@ -208,9 +234,13 @@ impl State {
     }
 }
 
-/// Beijing-time clock for a quote timestamp (seconds since the epoch).
-fn fmt_clock(ts: i64) -> String {
-    let s = (ts + 8 * 3_600).rem_euclid(86_400);
+/// Local-market clock for a quote timestamp (seconds since the epoch).
+fn fmt_clock(ts: i64, symbol: &str) -> String {
+    let market = market::Symbol::parse(symbol)
+        .map(|s| s.market)
+        .unwrap_or(Market::Cn);
+    let offset = market::utc_offset_hours(market, ts) as i64 * 3_600;
+    let s = (ts + offset).rem_euclid(86_400);
     format!("{:02}:{:02}:{:02}", s / 3_600, (s % 3_600) / 60, s % 60)
 }
 
@@ -233,8 +263,15 @@ mod tests {
     fn load_round_trips_all_keys() {
         let h = MockHost::install().with_capabilities(&["storage"]);
         let mut s = State::load();
-        s.watch.push(WatchItem { symbol: "1.600519".into(), cost: Some(1500.0), ..Default::default() });
-        s.sort = TableSort { column: 4, descending: true };
+        s.watch.push(WatchItem {
+            symbol: "1.600519".into(),
+            cost: Some(1500.0),
+            ..Default::default()
+        });
+        s.sort = TableSort {
+            column: 4,
+            descending: true,
+        };
         s.order_mode = OrderMode::Custom;
         s.meta.failures = 2;
         s.snapshot = Some(Snapshot {
@@ -253,7 +290,10 @@ mod tests {
         assert_eq!(restored.order_mode, OrderMode::Custom);
         assert_eq!(restored.meta.failures, 2);
         assert_eq!(restored.snapshot.unwrap().fetched_at, 123);
-        assert_eq!(h.storage()["watch.v1"], serde_json::to_string(&s.watch).unwrap());
+        assert_eq!(
+            h.storage()["watch.v1"],
+            serde_json::to_string(&s.watch).unwrap()
+        );
     }
 
     #[test]
@@ -266,6 +306,39 @@ mod tests {
         assert_eq!(s.order_mode, OrderMode::Column);
         assert_eq!(s.watch.len(), 1);
         assert_eq!(s.watch[0].symbol, "1.600519");
+    }
+
+    #[test]
+    fn legacy_snapshot_without_market_fields_loads() {
+        let _h = MockHost::install().with_capabilities(&["storage"]);
+        // A pre-multi-market `quotes.v1` has no `currency` / `anomaly` keys.
+        host::storage::set(
+            "quotes.v1",
+            r#"{"fetched_at":123,"source":"腾讯行情","quotes":[{"symbol":"1.600519","name":"贵州茅台","price":1438.55,"change_pct":0.23}]}"#,
+        )
+        .unwrap();
+        let s = State::load();
+        let snap = s.snapshot.unwrap();
+        assert_eq!(snap.quotes[0].symbol, "1.600519");
+        assert_eq!(snap.quotes[0].price, Some(1438.55));
+        assert_eq!(snap.quotes[0].currency, None);
+        assert_eq!(snap.quotes[0].anomaly, None);
+        // UI infers CNY from the A-share symbol, so display is unchanged.
+        assert_eq!(crate::model::currency_of(&snap.quotes[0].symbol), "CNY");
+    }
+
+    #[test]
+    fn legacy_watch_symbols_survive_load() {
+        let _h = MockHost::install().with_capabilities(&["storage"]);
+        host::storage::set(
+            "watch.v1",
+            r#"[{"symbol":"1.600519"},{"symbol":"0.000001"},{"symbol":"0.430047"}]"#,
+        )
+        .unwrap();
+        let s = State::load();
+        assert_eq!(s.watch.len(), 3);
+        assert_eq!(s.watch[0].symbol, "1.600519");
+        assert_eq!(s.watch[2].symbol, "0.430047");
     }
 
     #[test]
@@ -285,6 +358,53 @@ mod tests {
         let c = DisplayConfig::read();
         assert_eq!(c.precision, 3);
         assert!(!c.arrow_style);
+    }
+
+    #[test]
+    fn default_settings_use_arrows_and_runtime_clamps_bad_values() {
+        let h = MockHost::install().with_capabilities(&["storage"]);
+        let c = DisplayConfig::read();
+        assert_eq!(c.precision, 2);
+        assert!(c.arrow_style, "no stored style must default to arrows");
+        assert_eq!(c.stale_after_secs, 180);
+
+        h.set_setting("precision", "99");
+        h.set_setting("staleAfterSecs", "1");
+        let c = DisplayConfig::read();
+        assert_eq!(c.precision, 6);
+        assert_eq!(c.stale_after_secs, 30);
+
+        h.set_setting("precision", "-5");
+        h.set_setting("staleAfterSecs", "99999");
+        let c = DisplayConfig::read();
+        assert_eq!(c.precision, 0);
+        assert_eq!(c.stale_after_secs, 3600);
+    }
+
+    #[test]
+    fn settings_schema_exposes_only_live_keys_with_bounds() {
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("../settings/general.json")).unwrap();
+        let props = schema["properties"].as_object().unwrap();
+        let keys: Vec<&str> = props.keys().map(String::as_str).collect();
+        assert_eq!(keys.len(), 3, "unexpected settings keys: {keys:?}");
+        assert!(!props.contains_key("colorScheme"));
+        assert_eq!(props["changeStyle"]["default"], "arrow");
+        assert_eq!(props["changeStyle"]["presentation"], "segmented");
+        assert_eq!(
+            props["changeStyle"]["enumOptions"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(props["precision"]["default"], 2);
+        assert_eq!(props["precision"]["minimum"], 0);
+        assert_eq!(props["precision"]["maximum"], 6);
+        assert_eq!(props["precision"]["step"], 1);
+        assert_eq!(props["staleAfterSecs"]["default"], 180);
+        assert_eq!(props["staleAfterSecs"]["minimum"], 30);
+        assert_eq!(props["staleAfterSecs"]["maximum"], 3600);
     }
 
     #[test]

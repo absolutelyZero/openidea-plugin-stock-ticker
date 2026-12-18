@@ -1,6 +1,7 @@
 //! Domain model and pure presentation helpers. No host calls here, so every
 //! function can be unit-tested on the native target.
 
+use crate::market::{self, Market, Symbol};
 use openidea_plugin::views::TableSort;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -8,22 +9,50 @@ use std::cmp::Ordering;
 pub const COLUMNS: [&str; 4] = ["代码", "名称", "现价", "涨跌%"];
 pub const MAX_WATCH: usize = 200;
 
-/// `market.code` secid → the `sh`/`sz`/`bj` code Tencent's endpoints expect.
-/// Shared by batch quotes and the intraday endpoint so both address the same
-/// instrument, including Beijing listings (which use the `0.` channel).
+/// Internal secid → the code Tencent's endpoints expect. Shared by batch
+/// quotes and intraday so both address the same instrument:
+/// A-share `1.600519` → `sh600519`, `0.430047` → `bj430047`;
+/// HK `hk.00700` → `hk00700`; US `us.AAPL` → `usAAPL` (ticker keeps dots).
 pub(crate) fn tencent_code(secid: &str) -> Option<String> {
-    let (market, code) = secid.split_once('.')?;
-    if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
+    let sym = Symbol::parse(secid).ok()?;
+    match sym.market {
+        Market::Cn => {
+            if sym.code.len() != 6 || !sym.code.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let secid_prefix = secid.split_once('.').map(|(p, _)| p)?;
+            let prefix = match secid_prefix {
+                "1" => "sh",
+                // Beijing listings share the 0. channel in the stored secid.
+                "0" if sym.code.starts_with('4') || sym.code.starts_with('8') => "bj",
+                "0" => "sz",
+                _ => return None,
+            };
+            Some(format!("{prefix}{}", sym.code))
+        }
+        Market::Hk => {
+            if sym.code.is_empty()
+                || sym.code.len() > 5
+                || !sym.code.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            Some(format!("hk{}", sym.code))
+        }
+        Market::Us => {
+            if sym.code.is_empty()
+                || !sym
+                    .code
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.')
+            {
+                return None;
+            }
+            // Strip any exchange suffix defensively (canonical symbols are
+            // already base tickers, but tolerate `us.AAPL.OQ` from old data).
+            Some(format!("us{}", market::us_base_ticker(&sym.code)))
+        }
     }
-    let prefix = match market {
-        "1" => "sh",
-        // Beijing listings share the 0. channel in the stored secid.
-        "0" if code.starts_with('4') || code.starts_with('8') => "bj",
-        "0" => "sz",
-        _ => return None,
-    };
-    Some(format!("{prefix}{code}"))
 }
 
 /// One intraday sample. `time` is "HHMM"; `volume` is cumulative volume.
@@ -76,6 +105,14 @@ pub struct WatchItem {
 pub struct Quote {
     pub symbol: String,
     pub name: String,
+    /// Optional for backward compatibility: old `quotes.v1` snapshots have no
+    /// currency field and fall back to the value inferred from the symbol.
+    #[serde(default)]
+    pub currency: Option<String>,
+    /// True when an A-share quote moves beyond its board's price limit.
+    /// Flagged only — the row is never dropped or value silently corrected.
+    #[serde(default)]
+    pub anomaly: Option<bool>,
     pub price: Option<f64>,
     pub prev_close: Option<f64>,
     pub open: Option<f64>,
@@ -112,43 +149,42 @@ pub struct RenderOptions {
     pub order_mode: OrderMode,
 }
 
-/// Accept `1.600519`, `sh600519`, `600519`. Market is inferred from the first
-/// digit when omitted; index secids must be spelled out (see INDEX_SECIDS).
+/// Normalize any accepted form across all three markets. Kept here as a
+/// re-export so existing callers (`model::normalize`) remain unchanged.
 pub fn normalize(input: &str) -> Result<String, String> {
-    let s = input.trim().to_ascii_lowercase();
-    if s.is_empty() {
-        return Err("股票代码不能为空".into());
-    }
-    if let Some((market, code)) = s.split_once('.') {
-        if (market == "1" || market == "0")
-            && code.len() == 6
-            && code.bytes().all(|b| b.is_ascii_digit())
-        {
-            return Ok(format!("{market}.{code}"));
-        }
-    }
-    let (market, code) = match (s.strip_prefix("sh"), s.strip_prefix("sz")) {
-        (Some(rest), _) => ("1", rest),
-        (_, Some(rest)) => ("0", rest),
-        _ => ("", s.as_str()),
-    };
-    if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!("无法识别的股票代码：{input}（示例 600519 / sh600519）"));
-    }
-    let market = if !market.is_empty() {
-        market
-    } else if code.starts_with('6') {
-        "1"
-    } else if code.starts_with('0') || code.starts_with('3') {
-        "0"
-    } else {
-        return Err(format!("无法推断市场：{input}，请用 sh/sz 前缀"));
-    };
-    Ok(format!("{market}.{code}"))
+    market::normalize(input)
 }
 
+/// Code payload after the first dot, so `us.BRK.B` → `BRK.B`.
 pub fn code_of(symbol: &str) -> &str {
-    symbol.rsplit('.').next().unwrap_or(symbol)
+    symbol.split_once('.').map(|(_, code)| code).unwrap_or(symbol)
+}
+
+/// Display short code for the four-column table: A-share keeps its bare six
+/// digits (unchanged), HK/US get an uppercase market prefix for disambiguation.
+pub fn display_code(symbol: &str) -> String {
+    match Symbol::parse(symbol) {
+        Ok(sym) => match sym.market {
+            Market::Cn => sym.code,
+            Market::Hk => format!("HK.{}", sym.code),
+            Market::Us => format!("US.{}", sym.code),
+        },
+        Err(_) => symbol.to_string(),
+    }
+}
+
+/// Currency for a symbol, defaulting to CNY when the secid is unparseable.
+pub fn currency_of(symbol: &str) -> &'static str {
+    Symbol::parse(symbol)
+        .map(|s| s.market.currency())
+        .unwrap_or("CNY")
+}
+
+/// Market label for a symbol, defaulting to the A-share label.
+pub fn market_label(symbol: &str) -> &'static str {
+    Symbol::parse(symbol)
+        .map(|s| s.market.label())
+        .unwrap_or("沪深京")
 }
 
 fn fixed(value: Option<f64>, precision: usize) -> String {
@@ -205,12 +241,7 @@ pub fn ordered_rows(
     opts: RenderOptions,
 ) -> Vec<Row> {
     let quotes: std::collections::HashMap<&str, &Quote> = snapshot
-        .map(|s| {
-            s.quotes
-                .iter()
-                .map(|q| (q.symbol.as_str(), q))
-                .collect()
-        })
+        .map(|s| s.quotes.iter().map(|q| (q.symbol.as_str(), q)).collect())
         .unwrap_or_default();
 
     let mut rows: Vec<Row> = watch
@@ -228,7 +259,7 @@ pub fn ordered_rows(
             Row {
                 symbol: item.symbol.clone(),
                 cells: vec![
-                    code_of(&item.symbol).to_string(),
+                    display_code(&item.symbol),
                     name,
                     fixed(price, opts.precision),
                     signed(change_pct, opts.precision, "%", opts.arrow_style),
@@ -271,9 +302,53 @@ mod tests {
         assert_eq!(normalize(" 1.600519 ").unwrap(), "1.600519");
         assert_eq!(normalize("sz000001").unwrap(), "0.000001");
         assert_eq!(normalize("300750").unwrap(), "0.300750");
+        assert_eq!(normalize("AAPL").unwrap(), "us.AAPL");
+        assert_eq!(normalize("700").unwrap(), "hk.00700");
         assert!(normalize("").is_err());
-        assert!(normalize("AAPL").is_err());
         assert!(normalize("2.600519").is_err());
+    }
+
+    #[test]
+    fn display_code_distinguishes_markets() {
+        assert_eq!(display_code("1.600519"), "600519");
+        assert_eq!(display_code("0.000001"), "000001");
+        assert_eq!(display_code("hk.00700"), "HK.00700");
+        assert_eq!(display_code("us.AAPL"), "US.AAPL");
+        assert_eq!(display_code("us.BRK.B"), "US.BRK.B");
+        assert_eq!(code_of("us.BRK.B"), "BRK.B");
+    }
+
+    #[test]
+    fn cross_market_watch_rows_are_distinct_and_stable() {
+        let watch: Vec<WatchItem> = ["0.000001", "hk.00001", "us.AAPL"]
+            .iter()
+            .map(|s| WatchItem {
+                symbol: (*s).into(),
+                ..Default::default()
+            })
+            .collect();
+        let snap = Snapshot {
+            quotes: vec![
+                quote("0.000001", 12.0, 1.0),
+                quote("hk.00001", 60.0, -1.0),
+                quote("us.AAPL", 200.0, 2.0),
+            ],
+            ..Snapshot::default()
+        };
+        let rows = ordered_rows(
+            &watch,
+            Some(&snap),
+            RenderOptions {
+                precision: 2,
+                sort: sort(0, false),
+                arrow_style: true,
+                order_mode: OrderMode::Column,
+            },
+        );
+        let codes: Vec<&str> = rows.iter().map(|r| r.cells[0].as_str()).collect();
+        assert_eq!(codes, ["000001", "HK.00001", "US.AAPL"]);
+        let symbols: Vec<&str> = rows.iter().map(|r| r.symbol.as_str()).collect();
+        assert_eq!(symbols, ["0.000001", "hk.00001", "us.AAPL"]);
     }
 
     fn quote(symbol: &str, price: f64, pct: f64) -> Quote {
@@ -290,7 +365,10 @@ mod tests {
 
     #[test]
     fn renders_four_columns_with_the_change_arrow() {
-        let watch = vec![WatchItem { symbol: "1.600519".into(), ..WatchItem::default() }];
+        let watch = vec![WatchItem {
+            symbol: "1.600519".into(),
+            ..WatchItem::default()
+        }];
         let snap = Snapshot {
             quotes: vec![quote("1.600519", 1520.0, 1.33)],
             ..Snapshot::default()
@@ -298,7 +376,12 @@ mod tests {
         let rows = ordered_rows(
             &watch,
             Some(&snap),
-            RenderOptions { precision: 2, sort: sort(0, false), arrow_style: true, order_mode: OrderMode::Column },
+            RenderOptions {
+                precision: 2,
+                sort: sort(0, false),
+                arrow_style: true,
+                order_mode: OrderMode::Column,
+            },
         );
         assert_eq!(COLUMNS, ["代码", "名称", "现价", "涨跌%"]);
         assert_eq!(rows[0].cells.len(), 4);
@@ -308,7 +391,10 @@ mod tests {
 
     #[test]
     fn falling_quotes_are_marked_down() {
-        let watch = vec![WatchItem { symbol: "1.600519".into(), ..WatchItem::default() }];
+        let watch = vec![WatchItem {
+            symbol: "1.600519".into(),
+            ..WatchItem::default()
+        }];
         let snap = Snapshot {
             quotes: vec![quote("1.600519", 1480.0, -1.33)],
             ..Snapshot::default()
@@ -316,18 +402,31 @@ mod tests {
         let rows = ordered_rows(
             &watch,
             Some(&snap),
-            RenderOptions { precision: 2, sort: sort(0, false), arrow_style: true, order_mode: OrderMode::Column },
+            RenderOptions {
+                precision: 2,
+                sort: sort(0, false),
+                arrow_style: true,
+                order_mode: OrderMode::Column,
+            },
         );
         assert!(rows[0].cells[3].contains('▼'));
     }
 
     #[test]
     fn no_quote_renders_placeholders_without_panicking() {
-        let watch = vec![WatchItem { symbol: "1.600519".into(), ..WatchItem::default() }];
+        let watch = vec![WatchItem {
+            symbol: "1.600519".into(),
+            ..WatchItem::default()
+        }];
         let rows = ordered_rows(
             &watch,
             None,
-            RenderOptions { precision: 2, sort: sort(2, true), arrow_style: false, order_mode: OrderMode::Column },
+            RenderOptions {
+                precision: 2,
+                sort: sort(2, true),
+                arrow_style: false,
+                order_mode: OrderMode::Column,
+            },
         );
         assert_eq!(rows[0].cells[2], "—");
     }
@@ -336,7 +435,10 @@ mod tests {
     fn missing_values_sort_last_in_both_directions() {
         let watch: Vec<WatchItem> = ["1.600519", "0.000001", "0.300750"]
             .iter()
-            .map(|s| WatchItem { symbol: (*s).into(), ..WatchItem::default() })
+            .map(|s| WatchItem {
+                symbol: (*s).into(),
+                ..WatchItem::default()
+            })
             .collect();
         let snap = Snapshot {
             quotes: vec![quote("1.600519", 100.0, 1.0), quote("0.300750", 50.0, -1.0)],
@@ -346,7 +448,12 @@ mod tests {
             let rows = ordered_rows(
                 &watch,
                 Some(&snap),
-                RenderOptions { precision: 2, sort: sort(2, desc), arrow_style: true, order_mode: OrderMode::Column },
+                RenderOptions {
+                    precision: 2,
+                    sort: sort(2, desc),
+                    arrow_style: true,
+                    order_mode: OrderMode::Column,
+                },
             );
             assert_eq!(rows.last().unwrap().symbol, "0.000001");
         }
@@ -354,12 +461,23 @@ mod tests {
 
     #[test]
     fn arrow_style_can_be_turned_off() {
-        let watch = vec![WatchItem { symbol: "1.600519".into(), ..WatchItem::default() }];
-        let snap = Snapshot { quotes: vec![quote("1.600519", 1520.0, 1.33)], ..Snapshot::default() };
+        let watch = vec![WatchItem {
+            symbol: "1.600519".into(),
+            ..WatchItem::default()
+        }];
+        let snap = Snapshot {
+            quotes: vec![quote("1.600519", 1520.0, 1.33)],
+            ..Snapshot::default()
+        };
         let rows = ordered_rows(
             &watch,
             Some(&snap),
-            RenderOptions { precision: 2, sort: sort(0, false), arrow_style: false, order_mode: OrderMode::Column },
+            RenderOptions {
+                precision: 2,
+                sort: sort(0, false),
+                arrow_style: false,
+                order_mode: OrderMode::Column,
+            },
         );
         assert_eq!(rows[0].cells[3], "+1.33%");
     }
@@ -369,7 +487,10 @@ mod tests {
         // 代码按字典序会是 000001 < 300750 < 600519；watch 顺序刻意相反。
         let watch: Vec<WatchItem> = ["1.600519", "0.300750", "0.000001"]
             .iter()
-            .map(|s| WatchItem { symbol: (*s).into(), ..WatchItem::default() })
+            .map(|s| WatchItem {
+                symbol: (*s).into(),
+                ..WatchItem::default()
+            })
             .collect();
         let snap = Snapshot {
             quotes: vec![
@@ -397,7 +518,10 @@ mod tests {
     fn column_mode_still_sorts_by_selected_column() {
         let watch: Vec<WatchItem> = ["1.600519", "0.300750", "0.000001"]
             .iter()
-            .map(|s| WatchItem { symbol: (*s).into(), ..WatchItem::default() })
+            .map(|s| WatchItem {
+                symbol: (*s).into(),
+                ..WatchItem::default()
+            })
             .collect();
         let rows = ordered_rows(
             &watch,

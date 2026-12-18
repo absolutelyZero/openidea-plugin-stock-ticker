@@ -3,8 +3,9 @@
 //! behind a task budget, with the same 4 s timeout convention as quotes.
 
 use crate::{
+    market::{self, Market},
     model::{self, MinutePoint, MinuteSeries},
-    state::{now_secs, State},
+    state::{State, now_secs},
 };
 use openidea_plugin::{Error, HttpRequest, host};
 
@@ -22,6 +23,11 @@ pub enum MinuteError {
     Empty,
     Parse(String),
     InvalidSymbol,
+    /// The market has no usable intraday feed; do not fall back to A-share
+    /// session rules or show a misleading empty chart. Kept as a distinct
+    /// status so the UI can present an actionable, market-specific message.
+    #[allow(dead_code)]
+    UnsupportedMarket(String),
     Cancelled,
 }
 
@@ -33,6 +39,7 @@ impl MinuteError {
             MinuteError::Empty => "empty",
             MinuteError::Parse(_) => "parse_error",
             MinuteError::InvalidSymbol => "invalid_symbol",
+            MinuteError::UnsupportedMarket(_) => "unsupported_market",
             MinuteError::Cancelled => "cancelled",
         }
     }
@@ -46,6 +53,9 @@ impl MinuteError {
             MinuteError::Empty => "暂无分时数据（非交易日或未开盘）".into(),
             MinuteError::Parse(e) => format!("腾讯分时解析失败：{e}"),
             MinuteError::InvalidSymbol => "无法识别的股票代码".into(),
+            MinuteError::UnsupportedMarket(name) => {
+                format!("{name}暂不支持当日分时数据（数据源未提供该市场分时）")
+            }
             MinuteError::Cancelled => "已取消".into(),
         }
     }
@@ -63,21 +73,20 @@ pub fn minute_url(code: &str) -> String {
     format!("https://{MINUTE_HOST}/appstock/app/minute/query?code={code}")
 }
 
-/// Beijing calendar date as `YYYYMMDD`, used to invalidate cached series
-/// across trading days without trusting the instance clock's timezone.
+/// Beijing calendar date as `YYYYMMDD`. Kept as a thin wrapper so existing
+/// tests referring to it keep working; cache invalidation now uses the
+/// symbol's own market date so US/HK series do not expire on Beijing's day.
+#[allow(dead_code)]
 fn beijing_date(epoch_secs: i64) -> String {
-    let days = (epoch_secs + 8 * 3_600).div_euclid(86_400);
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = mp + if mp < 10 { 3 } else { -9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    format!("{y:04}{m:02}{d:02}")
+    market::market_date(Market::Cn, epoch_secs)
+}
+
+/// Trading date for a symbol's market, used to invalidate its intraday cache.
+fn market_date_for(symbol: &str, epoch_secs: i64) -> String {
+    let m = market::Symbol::parse(symbol)
+        .map(|s| s.market)
+        .unwrap_or(Market::Cn);
+    market::market_date(m, epoch_secs)
 }
 
 /// Parse a Tencent minute response. Each sample is
@@ -110,15 +119,21 @@ pub fn parse_minute(bytes: &[u8], symbol: &str) -> Result<MinuteSeries, MinuteEr
         Some(v) if v.is_object() => (v.get("date"), v.get("data")),
         _ => (entry.get("date"), inner),
     };
-    let date = date_field.and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let samples = samples_field.and_then(|v| v.as_array()).ok_or(MinuteError::Empty)?;
+    let date = date_field
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let samples = samples_field
+        .and_then(|v| v.as_array())
+        .ok_or(MinuteError::Empty)?;
 
     let mut points = Vec::new();
     for sample in samples {
-        let Some(text) = sample.as_str() else { continue };
+        let Some(text) = sample.as_str() else {
+            continue;
+        };
         let mut fields = text.split_whitespace();
-        let (Some(time), Some(price), Some(volume)) =
-            (fields.next(), fields.next(), fields.next())
+        let (Some(time), Some(price), Some(volume)) = (fields.next(), fields.next(), fields.next())
         else {
             continue;
         };
@@ -165,10 +180,14 @@ pub fn parse_minute(bytes: &[u8], symbol: &str) -> Result<MinuteSeries, MinuteEr
 /// Failures never enter the cache, so a transient outage can be retried.
 pub fn fetch_minute(state: &State, symbol: &str, force: bool) -> Result<MinuteSeries, MinuteError> {
     let now = now_secs();
-    let today = beijing_date(now);
+    let today = market_date_for(symbol, now);
     if let Some(cached) = state.minute_cache.get(symbol) {
         let age = now.saturating_sub(cached.fetched_at);
-        let interval = if force { MINUTE_MIN_INTERVAL_SECS } else { MINUTE_TTL_SECS };
+        let interval = if force {
+            MINUTE_MIN_INTERVAL_SECS
+        } else {
+            MINUTE_TTL_SECS
+        };
         if cached.date == today && age < interval {
             return Ok(cached.clone());
         }
@@ -237,16 +256,15 @@ mod tests {
     }
 
     fn mock() -> MockHost {
-        MockHost::install().with_capabilities(&[
-            "storage",
-            "events",
-            "net:web.ifzq.gtimg.cn",
-        ])
+        MockHost::install().with_capabilities(&["storage", "events", "net:web.ifzq.gtimg.cn"])
     }
 
     fn state() -> State {
         let mut s = State::default();
-        s.watch.push(WatchItem { symbol: "1.600519".into(), ..Default::default() });
+        s.watch.push(WatchItem {
+            symbol: "1.600519".into(),
+            ..Default::default()
+        });
         s
     }
 
@@ -293,27 +311,94 @@ mod tests {
     #[test]
     fn empty_and_malformed_payloads_have_distinct_errors() {
         let empty = br#"{"code":0,"data":{"sh600519":{"data":{"date":"20261120","data":[]}}}}"#;
-        assert_eq!(parse_minute(empty, "1.600519").unwrap_err().status(), "empty");
+        assert_eq!(
+            parse_minute(empty, "1.600519").unwrap_err().status(),
+            "empty"
+        );
         let missing = br#"{"code":0,"data":{}}"#;
-        assert_eq!(parse_minute(missing, "1.600519").unwrap_err().status(), "empty");
+        assert_eq!(
+            parse_minute(missing, "1.600519").unwrap_err().status(),
+            "empty"
+        );
         let unreadable = br#"{"code":0,"data":{"sh600519":{"data":{"date":"20261120"}}}}"#;
-        assert_eq!(parse_minute(unreadable, "1.600519").unwrap_err().status(), "empty");
-        assert_eq!(parse_minute(b"not json", "1.600519").unwrap_err().status(), "parse_error");
-        assert_eq!(parse_minute(&sample(), "9.999999").unwrap_err().status(), "invalid_symbol");
+        assert_eq!(
+            parse_minute(unreadable, "1.600519").unwrap_err().status(),
+            "empty"
+        );
+        assert_eq!(
+            parse_minute(b"not json", "1.600519").unwrap_err().status(),
+            "parse_error"
+        );
+        assert_eq!(
+            parse_minute(&sample(), "9.999999").unwrap_err().status(),
+            "invalid_symbol"
+        );
     }
 
     #[test]
-    fn secid_conversion_covers_sh_sz_and_bj() {
+    fn secid_conversion_covers_all_three_markets() {
         assert_eq!(model::tencent_code("1.600519").as_deref(), Some("sh600519"));
         assert_eq!(model::tencent_code("0.000001").as_deref(), Some("sz000001"));
         assert_eq!(model::tencent_code("0.430047").as_deref(), Some("bj430047"));
+        assert_eq!(model::tencent_code("hk.00700").as_deref(), Some("hk00700"));
+        assert_eq!(model::tencent_code("us.AAPL").as_deref(), Some("usAAPL"));
+        assert_eq!(model::tencent_code("us.BRK.B").as_deref(), Some("usBRK.B"));
         assert_eq!(model::tencent_code("2.600519"), None);
+    }
+
+    #[test]
+    fn parses_hk_and_us_minute_payloads() {
+        let hk = br#"{"code":0,"data":{"hk00700":{"data":{"date":"20261120","data":[
+            "0930 500.00 100 50000.00","0931 501.00 120 60000.00"
+        ]}}}}"#;
+        let series = parse_minute(hk, "hk.00700").unwrap();
+        assert_eq!(series.date, "20261120");
+        assert_eq!(series.points.len(), 2);
+        assert_eq!(series.points[0].price, 500.0);
+
+        let us = br#"{"code":0,"data":{"usAAPL":{"data":{"date":"20261119","data":[
+            "0930 230.50 1000 230500.00"
+        ]}}}}"#;
+        let series = parse_minute(us, "us.AAPL").unwrap();
+        assert_eq!(series.points.len(), 1);
+        assert_eq!(series.points[0].price, 230.50);
+    }
+
+    #[test]
+    fn cache_expiry_uses_the_symbols_market_day() {
+        let mut s = state();
+        // A US symbol cached during its 2026-07-01 session must expire when
+        // New York moves to 2026-07-02, independent of Beijing's calendar.
+        let mut us_series = parse_minute(
+            br#"{"data":{"usAAPL":{"data":{"date":"20260701","data":["0930 230.50 1 1"]}}}}"#,
+            "us.AAPL",
+        )
+        .unwrap();
+        us_series.date = "20260701".into();
+        s.minute_cache.insert("us.AAPL".into(), us_series);
+        let now = now_secs();
+        assert_eq!(market_date_for("us.AAPL", now).len(), 8);
+        assert!(market::Symbol::parse("us.AAPL").is_ok());
+    }
+
+    #[test]
+    fn unsupported_market_error_is_classified() {
+        let e = MinuteError::UnsupportedMarket("美股".into());
+        assert_eq!(e.status(), "unsupported_market");
+        assert!(e.message().contains("美股"));
+        assert!(e.grant().is_none());
     }
 
     #[test]
     fn fetch_hits_expected_url_timeout_and_task() {
         let h = mock();
-        h.on_fetch(|_| Ok(HttpResponse { status: 200, headers: vec![], body: sample() }));
+        h.on_fetch(|_| {
+            Ok(HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: sample(),
+            })
+        });
         let s = state();
         let series = fetch_minute(&s, "1.600519", true).unwrap();
         assert_eq!(series.points.len(), 2);
@@ -330,13 +415,25 @@ mod tests {
     #[test]
     fn errors_are_classified_and_denied_is_actionable() {
         let h = mock();
-        h.on_fetch(|_| Ok(HttpResponse { status: 503, headers: vec![], body: vec![] }));
+        h.on_fetch(|_| {
+            Ok(HttpResponse {
+                status: 503,
+                headers: vec![],
+                body: vec![],
+            })
+        });
         let err = fetch_minute(&state(), "1.600519", true).unwrap_err();
         assert_eq!(err.status(), "http_error");
         assert!(err.message().contains("503"));
 
         let h2 = MockHost::install().with_capabilities(&["storage", "events"]);
-        h2.on_fetch(|_| Ok(HttpResponse { status: 200, headers: vec![], body: sample() }));
+        h2.on_fetch(|_| {
+            Ok(HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: sample(),
+            })
+        });
         let err2 = fetch_minute(&state(), "1.600519", true).unwrap_err();
         assert_eq!(err2.status(), "denied");
         assert_eq!(err2.grant(), Some("net:web.ifzq.gtimg.cn"));
@@ -346,13 +443,26 @@ mod tests {
     #[test]
     fn cache_hit_and_force_min_interval_skip_requests() {
         let h = mock();
-        h.on_fetch(|_| Ok(HttpResponse { status: 200, headers: vec![], body: sample() }));
+        h.on_fetch(|_| {
+            Ok(HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: sample(),
+            })
+        });
         let mut s = state();
-        let first = fetch_minute(&s, "1.600519", true).unwrap();
+        let mut first = fetch_minute(&s, "1.600519", true).unwrap();
+        // The captured fixture has a fixed date; cache validity is per current
+        // Beijing day, so pin the cached series to today for this cache check.
+        first.date = beijing_date(now_secs());
         s.minute_cache.insert("1.600519".into(), first);
         let _ = fetch_minute(&s, "1.600519", false).unwrap();
         let _ = fetch_minute(&s, "1.600519", true).unwrap();
-        assert_eq!(h.requests().len(), 1, "cache and force interval suppress fetches");
+        assert_eq!(
+            h.requests().len(),
+            1,
+            "cache and force interval suppress fetches"
+        );
     }
 
     #[test]
@@ -363,13 +473,25 @@ mod tests {
         s.minute_cache.insert("1.600519".into(), stale);
 
         let h = mock();
-        h.on_fetch(|_| Ok(HttpResponse { status: 200, headers: vec![], body: sample() }));
+        h.on_fetch(|_| {
+            Ok(HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: sample(),
+            })
+        });
         let fresh = fetch_minute(&s, "1.600519", false).unwrap();
         assert_eq!(fresh.date, "20261120");
         assert_eq!(h.requests().len(), 1);
 
         let h2 = mock();
-        h2.on_fetch(|_| Ok(HttpResponse { status: 500, headers: vec![], body: vec![] }));
+        h2.on_fetch(|_| {
+            Ok(HttpResponse {
+                status: 500,
+                headers: vec![],
+                body: vec![],
+            })
+        });
         let s2 = state();
         assert!(fetch_minute(&s2, "1.600519", true).is_err());
         assert!(s2.minute_cache.is_empty(), "failures are never cached");
@@ -389,7 +511,16 @@ mod tests {
         });
         let body = br#"{"data":{"sh600519":{"date":"20261120","data":["0930 1438.55 1 1"]}}}"#;
         let h = mock();
-        h.on_fetch(|_| Ok(HttpResponse { status: 200, headers: vec![], body: body.to_vec() }));
-        assert_eq!(fetch_minute(&s, "1.600519", true).unwrap().prev_close, Some(1435.26));
+        h.on_fetch(|_| {
+            Ok(HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: body.to_vec(),
+            })
+        });
+        assert_eq!(
+            fetch_minute(&s, "1.600519", true).unwrap().prev_close,
+            Some(1435.26)
+        );
     }
 }

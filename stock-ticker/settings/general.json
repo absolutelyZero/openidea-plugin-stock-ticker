@@ -3,24 +3,37 @@
     "precision": {
       "type": "integer",
       "title": "小数位数",
-      "default": 2
+      "default": 2,
+      "minimum": 0,
+      "maximum": 6,
+      "step": 1
     },
     "staleAfterSecs": {
       "type": "integer",
       "title": "陈旧阈值（秒）",
-      "default": 180
+      "default": 180,
+      "minimum": 30,
+      "maximum": 3600,
+      "step": 1
     },
     "changeStyle": {
       "type": "string",
       "title": "涨跌样式",
-      "enum": ["sign", "arrow"],
-      "default": "sign"
-    },
-    "colorScheme": {
-      "type": "string",
-      "title": "涨跌配色",
-      "enum": ["cn", "us", "none"],
-      "default": "cn"
+      "enum": ["arrow", "sign"],
+      "default": "arrow",
+      "presentation": "segmented",
+      "enumOptions": [
+        {
+          "value": "arrow",
+          "label": "箭头（▲▼）",
+          "description": "上涨用 ▲、下跌用 ▼ 标出方向"
+        },
+        {
+          "value": "sign",
+          "label": "符号（±）",
+          "description": "只使用正负号与百分号，不带方向箭头"
+        }
+      ]
     }
   }
 }
